@@ -441,8 +441,8 @@ impl AnnIndex for HnswIndex {
 
         // ── First node ───────────────────────────────────────────────────────
         if self.entry_point.is_none() {
-            for l in 0..=max_layer {
-                self.layers[l].insert(id, Vec::new());
+            for layer in &mut self.layers[..=max_layer] {
+                layer.insert(id, Vec::new());
             }
             self.entry_point = Some(id);
             self.entry_layer = max_layer;
@@ -495,8 +495,8 @@ impl AnnIndex for HnswIndex {
 
         // Promote entry point when new node reaches a higher layer.
         if max_layer > entry_layer {
-            for lc in entry_layer + 1..=max_layer {
-                self.layers[lc].insert(id, Vec::new());
+            for layer in &mut self.layers[entry_layer + 1..=max_layer] {
+                layer.insert(id, Vec::new());
             }
             self.entry_point = Some(id);
             self.entry_layer = max_layer;

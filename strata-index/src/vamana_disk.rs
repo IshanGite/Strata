@@ -397,8 +397,10 @@ impl VamanaDiskIndex {
             // sequential I/O). We read into buf, then interpret the f32 slice.
             vecs_file.read_at(&mut buf, self.vecs_node_offset(pos))?;
             let vec: Vec<f32> = buf[8..] // skip the stored id prefix
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             scored.push((id, l2_distance(query, &vec)));
         }
@@ -631,8 +633,10 @@ fn read_graph_meta(path: &Path) -> Result<(usize, u32, u32, Vec<u64>), IndexErro
         ));
     }
     let entry_points = footer[4..]
-        .chunks_exact(8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b))
         .collect();
 
     Ok((num_points, dims, max_degree, entry_points))
