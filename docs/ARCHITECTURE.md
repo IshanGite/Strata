@@ -8,7 +8,7 @@ STRATA is a sharded distributed vector database written in Rust, targeted at App
 
 ### Single-Shard Write (Put / Delete)
 1. **Client Request**: The client issues a write request containing `(key, value, ts)` or a delete request `(key, ts)` targeting a specific key.
-2. **Routing**: The client queries the `ShardRouter` to find the correct `ShardId` for the key (using consistent hashing).
+2. **Routing**: The client queries the `ShardRouter` to find the correct `ShardId` for the key (by key range).
 3. **Consensus (Raft Proposals)**: The client routes the request to the leader of the Raft group managing that shard.
 4. **Append Entries**: The Raft leader appends the write/delete command to its local log and broadcasts it to followers via `send_append_entries`.
 5. **Commit & Apply**: Once a quorum has acknowledged the entry, the leader commits it and applies the command to its `StateMachine`.
@@ -17,7 +17,7 @@ STRATA is a sharded distributed vector database written in Rust, targeted at App
 
 ### Single-Shard Read (Get / Scan)
 1. **Client Request**: The client issues a read request for a key as of a specific `HlcTimestamp`.
-2. **Routing**: The client identifies the target shard via the `ShardRouter` and sends the query to a replica (or leader for linearizable read).
+2. **Routing**: The client identifies the target shard via the `ShardRouter` and sends the query to a replica. There is no leader lease or read index, so reads are not linearizable and can be stale.
 3. **Storage Engine Get**: The node queries the local `Storage` using `Storage::get(key, as_of)`.
 4. **MVCC Resolution**: The storage engine scans versions of the key. It returns the value associated with the largest timestamp $T \le \text{as\_of}$. If the latest version at or before `as_of` is a deletion tombstone, or if no version exists, it returns `None`.
 5. **Response**: The resolved value is returned.
@@ -102,103 +102,78 @@ Versioned keys are periodically flushed from memory to disk SSTables.
 
 ## 4. Raft State Machine Commands
 
-The consensus layer applies replicated log entries to state machines. Each log entry is encoded in binary format (e.g., via `bincode` or `prost` Proto):
+Each log entry holds one `ShardCommand` (`strata-sharding`):
 
-```rust
-pub enum Command {
-    Put {
-        key: Vec<u8>,
-        value: Vec<u8>,
-        ts: HlcTimestamp,
-    },
-    Delete {
-        key: Vec<u8>,
-        ts: HlcTimestamp,
-    },
-    PrepareTxn {
-        txn_id: Vec<u8>,
-        mutations: Vec<Mutation>,
-    },
-    CommitTxn {
-        txn_id: Vec<u8>,
-        commit_ts: HlcTimestamp,
-    },
-    RollbackTxn {
-        txn_id: Vec<u8>,
-    },
-}
-```
+| Command | Fields |
+|---|---|
+| `Put` | `key`, `value`, `ts` |
+| `Delete` | `key`, `ts` |
+| `Split` | `new_shard_id`, `split_key` |
+| `Merge` | `target_shard_id` |
+| `TxnPrewrite` | `key`, `value`, `primary`, `start_ts`, `ttl` |
+| `TxnCommit` | `key`, `start_ts`, `commit_ts`, `is_primary` |
+| `TxnRollback` | `key`, `start_ts` |
 
-State machine operations are deterministic. The state machine applies command payloads to update locks, versioned user data, and commit markers in the storage engine.
+Vector index updates are not among them, so the server's indexes are not replicated.
 
 ---
 
-## 5. Vamana On-Disk Graph Layout
+## 5. Vamana On-Disk Layout
 
-For out-of-core Approximate Nearest Neighbor (ANN) search, STRATA uses the Vamana graph algorithm. The graph is stored on disk to support memory-mapped execution.
+The index is four files, described in full at the top of `strata-index/src/vamana_disk.rs`:
 
-### Graph File Format
-```
-+----------------------------------------+
-|                 Header                 | (Num Points, Dimensions, Max Degree)
-+----------------------------------------+
-|                                        |
-|              Point Record              | (Vector float values, user metadata u64)
-|                                        |
-+----------------------------------------+
-|                                        |
-|             Adjacency List             | (Neighbor IDs list)
-|                                        |
-+----------------------------------------+
-```
+| File | Contents |
+|---|---|
+| `.vamana` | Header (magic, point count, dimensions, maximum degree, medoid ID); one record per node (ID, neighbour count, neighbour IDs); footer listing the search entry points |
+| `.vecs` | One record per node: ID and full-precision vector, in the same order |
+| `.pq` | The product quantiser's codebooks |
+| `.pqc` | The PQ code of every node |
 
-Each index node is serialized in a contiguous chunk:
-- `ID`: `u64`
-- `Vector`: `[f32; D]` (where `D` is the dimension)
-- `Neighbor Count`: `u32`
-- `Neighbor IDs`: `[u64; max_degree]`
-
-This format allows fast random access reads via `pread` or direct `mmap`, avoiding loading the entire graph into memory during queries.
+A search keeps the PQ codes, codebooks, offsets and entry points in memory, walks the graph with `pread`, then reads full
+vectors to re-rank the best candidates. **Building** the index still holds every vector in memory.
 
 ---
 
 ## 6. Shard Routing Table Format
 
-The routing table assigns key ranges or hashes to individual shard groups.
+Each route assigns a key range to a shard group.
 
 ```rust
-pub struct RouteEntry {
+pub struct RangeRoute {
     pub start_key: Vec<u8>,      // start of range (inclusive)
-    pub end_key: Vec<u8>,        // end of range (exclusive)
+    pub end_key: Vec<u8>,        // end of range (exclusive); empty means no upper bound
     pub shard_id: ShardId,       // logical shard
-    pub raft_group: Vec<NodeId>, // nodes hosting this shard (leader/followers)
+    pub raft_group: Vec<NodeId>, // nodes hosting this shard
 }
 ```
 
-The router maintains a sorted list of `RouteEntry` objects. A key is routed by performing a binary search on the entries to find the range `[start_key, end_key)` that encompasses it. The table is updated dynamically when splits, merges, or rebalances occur.
+A key is routed by scanning the routes for the range `[start_key, end_key)` that contains it.
 
 ---
 
 ## 7. Performance Benchmarks (strata-simd)
 
-The following tables show real benchmark latencies and PQ recall curves measured on this machine:
+Measured on an Apple M4 with random vectors. Rerun with:
+
+```bash
+cargo test --release -p strata-simd --test simd_tests benchmarks -- --nocapture
+```
 
 ### 1. Vector Distance Metric Latency
-*Evaluated across 10,000 iterations for 128-dimensional vectors.*
+*10,000 calls on one pair of 128-dimensional vectors. A microbenchmark this small is indicative only.*
 
 | Metric | Dimension | Scalar Latency (ns) | NEON / Dispatch Latency (ns) | Speedup |
 |---|---|---|---|---|
-| Dot Product | 128 | 1364.22 | 934.53 | 1.46x |
-| L2 Distance | 128 | 1451.62 | 995.15 | 1.46x |
-| Cosine Dist | 128 | 4147.91 | 2715.86 | 1.53x |
-| L1 Distance | 128 | 1543.26 | 1010.72 | 1.53x |
+| Dot Product | 128 | 105 | 28 | 3.8x |
+| L2 Distance | 128 | 95 | 30 | 3.2x |
+| Cosine Dist | 128 | 309 | 71 | 4.3x |
+| L1 Distance | 128 | 91 | 24 | 3.8x |
 
-### 2. Product Quantization (PQ) recall and ADC latency curves
-*Evaluated against a dataset of 1,000 vectors using Recall@20.*
+### 2. Product Quantization (PQ) recall and ADC latency
+*1,000 vectors, one random query, so recall moves by several points between runs.*
 
 | Compression Ratio | M Subspaces | Bytes per Vector | ADC Latency (ns) | Recall@20 |
 |---|---|---|---|---|
-| 64.00x | 8 | 8 B | 61.58 | 35.00% |
-| 32.00x | 16 | 16 B | 100.75 | 40.00% |
-| 16.00x | 32 | 32 B | 186.21 | 60.00% |
-
+| 64x | 8 | 8 B | 3 | 45% |
+| 32x | 16 | 16 B | 4 | 60% |
+| 16x | 32 | 32 B | 8 | 75% |

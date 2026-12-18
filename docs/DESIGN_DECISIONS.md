@@ -9,11 +9,12 @@ Strata needs an indexing algorithm for fast, high-recall approximate nearest nei
 
 ### Alternatives
 - **HNSW (Hierarchical Navigable Small World):** The industry standard (used by FAISS, Weaviate, Qdrant, Milvus). It uses a multi-layered graph for fast logarithmic search but consumes significant memory (bidirectional edges on multiple layers).
-- **Vamana (DiskANN):** A single-layer graph algorithm tailored for out-of-core (disk-backed) memory. It builds an RNG (Relative Neighborhood Graph) and optimizes for lower memory overhead and highly sequential disk reads.
+- **Vamana (DiskANN):** A single-layer graph algorithm tailored for out-of-core (disk-backed) memory. It builds a pruned proximity graph whose neighbour lists can be read from disk during search.
 
 ### Decision
-**Vamana** was selected for Strata's primary on-disk index, with a fallback to HNSW for in-memory partitions.
-- **Why:** Vector embeddings are extremely memory intensive. HNSW's memory footprint grows impractically large when scaling to billions of vectors. Vamana allows Strata to spill indexes to SSDs while maintaining high recall and acceptable latency, drastically reducing the total cost of ownership (TCO) for cluster operators.
+**Vamana** is the on-disk index and **HNSW** the in-memory one.
+- **Why:** HNSW keeps every vector and edge in memory. A Vamana search keeps only compressed codes there and reads the rest
+  from disk. The server currently uses HNSW only, and building a Vamana index still needs every vector in memory.
 
 ## 2. Sharding Strategy: Hash vs. Range
 
@@ -21,17 +22,18 @@ Strata needs an indexing algorithm for fast, high-recall approximate nearest nei
 Data must be partitioned across nodes in the Raft cluster to scale out storage and compute.
 
 ### Alternatives
-- **Hash Sharding:** Keys are hashed, and the hash determines the shard. Leads to perfectly even data distribution and avoids hotspots.
-- **Range Sharding:** Keys are ordered sequentially, and contiguous blocks of keys form a shard. Allows for efficient range queries.
+- **Hash Sharding:** Keys are hashed, and the hash determines the shard. Even distribution, but no efficient range scans.
+- **Range Sharding:** Contiguous blocks of keys form a shard. Allows range scans, split and merge, but can develop hotspots.
 
 ### Decision
-**Hash Sharding** is utilized for vector data.
-- **Why:** Vector similarity search (k-NN) inherently requires a scatter-gather query pattern across all data since nearest neighbors could reside anywhere in the dataset. Range sharding offers no optimization for vector search unless vectors are pre-clustered (like IVF), which adds unacceptable write-time overhead. Hash sharding guarantees evenly distributed data and query load, preventing stragglers during the scatter-gather fan-out.
+**Range Sharding.** The routing table maps key ranges to Raft groups.
+- **Why:** it supports ordered scans and lets a shard be split or merged by moving a boundary. Vector k-NN search has to
+  scatter to every shard under either scheme, so it does not decide the question. Hotspots are left to the rebalancer.
 
 ## 3. Clock Synchronization: HLC vs. TrueTime
 
 ### Context
-Cross-shard distributed transactions require globally comparable timestamps to provide Serializability.
+Cross-shard distributed transactions require comparable timestamps to order writes.
 
 ### Alternatives
 - **Google TrueTime:** Hardware-assisted clocks (atomic/GPS) providing strict bounds on uncertainty. Offers external consistency (Strict Serializability) but requires specialized hardware.
@@ -39,7 +41,7 @@ Cross-shard distributed transactions require globally comparable timestamps to p
 
 ### Decision
 **Hybrid Logical Clocks (HLC)**.
-- **Why:** Strata is designed to be an open-source system deployable on commodity hardware in standard cloud environments (AWS, GCP, bare metal) where hardware-assisted bounded clocks are unavailable. HLCs provide strong Serializability without external consistency, which is an acceptable tradeoff for most open-source deployments.
+- **Why:** Strata is designed to be an open-source system deployable on commodity hardware in standard cloud environments (AWS, GCP, bare metal) where hardware-assisted bounded clocks are unavailable. HLCs order causally related events without special hardware, but give no external consistency.
 
 ## 4. Distributed Transactions: Percolator vs. Basic 2PC
 
@@ -52,4 +54,4 @@ To support atomic multi-shard writes and secondary indexing updates, a distribut
 
 ### Decision
 **Percolator-style 2PC**.
-- **Why:** Percolator elegantly maps to our Raft-backed LSM tree. By storing locks alongside data (`lock_key`, `write_key`), we remove the need for a centralized transaction manager, eliminating a massive scalability bottleneck and single point of failure. It natively provides Snapshot Isolation (upgraded to Serializability via conflict checking) and supports lock-free MVCC reads.
+- **Why:** Percolator elegantly maps to our Raft-backed LSM tree. By storing locks alongside data (`lock_key`, `write_key`), we remove the need for a centralized transaction manager, eliminating a massive scalability bottleneck and single point of failure. It targets Snapshot Isolation, not Serializability, and supports multi-version reads.

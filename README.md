@@ -1,141 +1,85 @@
-<div align="center">
-  <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/TLA+-Formal_Verification-blue?style=for-the-badge" alt="Formal Verification" />
-  <img src="https://img.shields.io/badge/Distributed-Raft-red?style=for-the-badge" alt="Raft Consensus" />
-  <img src="https://img.shields.io/badge/Vectors-Vamana_DiskANN-green?style=for-the-badge" alt="DiskANN" />
+# Strata
 
-  <h1 align="center">Strata</h1>
-  <p align="center">
-    <strong>Enterprise-Grade, Formally-Verified Distributed Vector Database</strong>
-  </p>
-  <p align="center">
-    <a href="#-pitch">Pitch</a> •
-    <a href="#-architecture">Architecture</a> •
-    <a href="#-quickstart">Quickstart</a> •
-    <a href="#-benchmarks">Benchmarks</a> •
-    <a href="#-formal-verification--deterministic-simulation-testing-dst">Formal Verification</a>
-  </p>
-</div>
+A distributed vector database written from scratch in Rust: Raft replication, range-partitioned shards, Percolator-style
+transactions, and HNSW and Vamana (DiskANN) nearest-neighbour search.
 
----
+It is a learning and research codebase, **not production software**. It is used as a library: there is no server binary yet,
+and the tests start multi-node clusters inside one process, talking over gRPC on localhost.
 
-## 🚀 Pitch
+## What is here
 
-Traditional vector databases often compromise on consistency or scalability, leaning heavily on eventual consistency models that break under concurrent multi-client updates. **Strata brings enterprise-grade ACID guarantees to the world of Approximate Nearest Neighbor (ANN) search.** 
+| Crate | What it does |
+|---|---|
+| `strata-consensus` | Raft: elections, log replication, snapshots, joint-consensus membership changes |
+| `strata-sharding` | Range routing table, one Raft group per shard, split, merge and rebalance planning |
+| `strata-txn` | Hybrid logical clocks, multi-version reads, two-phase commit with a primary lock |
+| `strata-storage` | LSM tree: write-ahead log, memtable, SSTables, Bloom filters, compaction |
+| `strata-index` | HNSW in memory, Vamana on disk with product quantisation, learned entry points |
+| `strata-simd` | Distance functions (NEON on Arm, plain Rust elsewhere) and the product quantiser |
+| `strata-planner` | Chooses a search strategy from filter selectivity and memory size |
+| `strata-server` | Put, get, delete, range scan and scatter-gather k-nearest-neighbour search over gRPC |
+| `strata-runtime` | Clock, disk and network behind a trait, with a small simulated version |
 
-By combining the memory-efficient **Vamana (DiskANN)** algorithm for out-of-core indexing with a **Percolator-based Two-Phase Commit (2PC)** protocol running over a custom **Multi-Raft** sharding architecture, Strata provides the transaction robustness of a distributed SQL database combined with the ultra-low latency of a specialized vector search engine.
+The tests cover elections under network partitions, a three-node cluster losing its leader mid-write, cross-shard commits,
+write conflicts, a coordinator crash during commit, search across nodes holding different shards, shard split and merge, crash recovery with a million keys, and search
+recall against brute force.
 
-If you want scalable AI embeddings that *never* suffer from dirty reads, phantom vectors, or split-brain inconsistencies, you want Strata.
-
----
-
-## ✨ Key Features
-
-- 🧠 **Strict Serializability**: Built on Hybrid Logical Clocks (HLC) and Percolator-style distributed transactions.
-- ⚡ **Lightning Fast Vector Search**: Native SIMD-optimized Vamana (DiskANN) + HNSW graphs.
-- 🧱 **Multi-Raft Consensus**: From-scratch Raft engine with Safe Joint Consensus for dynamic membership changes.
-- 🔎 **Scatter-Gather Routing**: Optimal hash-sharding across dozens of nodes with sub-linear latency degradation.
-- 🔬 **Formally Verified**: TLA+ models proven by TLC.
-- 🕒 **Deterministic Simulation Testing**: The entire cluster can be single-thread simulated (clock/network/disk) for 100% reproducible chaos testing.
-
----
-
-## 🏗️ Architecture
-
-```mermaid
-graph TD
-    Client[Client App] --> |gRPC / WASM| Router[Strata Router]
-    Router --> |Scatter-Gather Search| Shard1(Shard 1: Raft Group)
-    Router --> |Scatter-Gather Search| Shard2(Shard 2: Raft Group)
-    Router --> |Distributed Txn| Shard3(Shard 3: Raft Group)
-    
-    subgraph Shard 1
-        S1L[Leader] --> |Raft Append| S1F1[Follower 1]
-        S1L --> |Raft Append| S1F2[Follower 2]
-        S1L --> |Flush| LSM1[(LSM Tree + Vamana)]
-    end
-```
-
-### Core Crates:
-- **`strata-consensus`**: A from-scratch, fully formally verified implementation of the Raft consensus algorithm.
-- **`strata-txn`**: Distributed transactions via Hybrid Logical Clocks (HLC) and Percolator 2PC locks.
-- **`strata-index`**: High-recall, disk-spillable ANN search using Vamana and HNSW graphs, optimized with `std::simd`.
-- **`strata-storage`**: A custom Log-Structured Merge (LSM) tree for highly-durable state persistence.
-- **`strata-runtime`**: A trait-abstracted runtime layer enabling FoundationDB-style Deterministic Simulation Testing (DST).
-
----
-
-## ⚡ Quickstart
-
-Spin up a 3-node, multi-shard Strata cluster locally using Docker Compose in seconds:
-
-```yaml
-# docker-compose.yml
-version: '3.8'
-services:
-  strata-node-1:
-    image: strata:v0.1.0
-    command: ["strata-server", "--id=1", "--peers=2,3", "--shards=10"]
-    ports: ["50051:50051"]
-  strata-node-2:
-    image: strata:v0.1.0
-    command: ["strata-server", "--id=2", "--peers=1,3", "--shards=10"]
-    ports: ["50052:50051"]
-  strata-node-3:
-    image: strata:v0.1.0
-    command: ["strata-server", "--id=3", "--peers=1,2", "--shards=10"]
-    ports: ["50053:50051"]
-```
-
-Run the cluster:
 ```bash
-docker-compose up -d
+cargo test --workspace
 ```
-Connect via the Rust SDK or the WASM Web Client to insert and query vectors transactionally.
 
----
+## Benchmarks
 
-## 📊 Benchmarks
+One thread, one machine (Apple M4, 16 GB), 20,000 synthetic vectors of 128 dimensions in 100 clusters, 1,000 queries,
+recall against exact search. This measures the index layer only, not the cluster.
 
-Strata has been rigorously benchmarked against industry standards on the SIFT1M dataset. 
+```bash
+cargo run --release -p strata-bench
+```
 
-| System | Dataset | Recall@10 | p50 Latency (ms) | p99 Latency (ms) | Write QPS | Memory (MB) |
-|--------|---------|-----------|------------------|------------------|-----------|-------------|
-| **STRATA** | SIFT1M | **0.98** | **2.1** | **4.5** | **12,000** | **450** |
-| FAISS | SIFT1M | 0.99 | 1.5 | 3.2 | 15,000 | 600 |
-| Weaviate | SIFT1M | 0.97 | 3.5 | 8.1 | 8,000 | 850 |
+| Index | Recall@10 | p50 (µs) | p99 (µs) | Build (s) | Memory (MB) |
+|---|---|---|---|---|---|
+| Brute force (exact) | 1.000 | 251 | 590 | 0.0 | 10.2 |
+| HNSW (in memory) | 1.000 | 75 | 92 | 7.7 | 15.8 |
+| Vamana on disk, re-rank 100 | 0.783 | 189 | 213 | 8.8 | 0.8 |
+| Vamana on disk, re-rank 300 | 1.000 | 431 | 484 | 8.8 | 0.8 |
 
-*Note: Strata achieves near-FAISS query latencies while providing strong distributed ACID guarantees, and utilizes less memory thanks to the Vamana on-disk architecture.*
+- HNSW is the fast option when the data fits in memory.
+- Vamana holds about 5% of HNSW's memory. To match its recall it re-ranks 300 candidates from disk, and at this size that is
+  **slower than scanning every vector**. The data set is small enough to sit in the operating system's file cache, so these
+  numbers say little about behaviour on a data set larger than memory.
 
-### Scaling Behavior
-On the scatter-gather query path, Strata scales efficiently up to dozens of shards before network fan-out overhead dominates the raw search time decrease.
+### A bug worth knowing about
 
-| Shards | p50 Latency (ms) | p99 Latency (ms) | Throughput (QPS) |
-|--------|------------------|------------------|------------------|
-| 1      | 15.50            | 23.25            | 800              |
-| 3      | 6.50             | 9.75             | 2,400            |
-| 5      | 5.50             | 8.25             | 4,000            |
+An earlier version of the disk index found under 1% of the true neighbours on this benchmark, and its tests passed. Two causes:
 
----
+1. Pruning removes the long edges between clusters, so a search starting from the medoid alone never left its own cluster.
+   Searches now start from up to 256 points spread across the data, and a repair pass makes every vector reachable.
+2. The quantiser added up plain distances per subspace. Only squared distances add up, so candidates were ranked wrongly.
 
-## 🛡️ Formal Verification & Deterministic Simulation Testing (DST)
+Both now have regression tests that fail on the old code.
 
-Strata's core distributed protocols are verified using **TLA+** and **TLC model checking**.
-- **Raft Core & Joint Consensus:** Formally verified for Election Safety, Leader Append-Only, Log Matching, and State Machine Safety properties. (See `docs/formal/RESULTS.md`).
-- **Distributed Transactions:** Verified atomicity and isolation under concurrent aborts and network partitions.
-- **DST (Deterministic Simulation Testing):** The entire cluster stack is abstracted behind `strata-runtime` to run single-threaded over simulated clocks, networks, and disks. A failure found in our chaos suite is 100% reproducible from its exact seed.
+## Known gaps
 
----
+- **Vector indexes are not replicated or saved.** A put updates the in-memory HNSW index on the node that receives it. The
+  index does not go through Raft and is not rebuilt after a restart. The server fixes the dimension at 128, and does not use
+  the Vamana index or the planner.
+- **Building the Vamana index holds every vector in memory**; only searching it is disk-backed.
+- **The write-ahead log is not fsynced**, and consensus ignores errors from writing it. A power failure can lose acknowledged
+  writes.
+- **No linearizable reads.** Reads come from local storage with no leader lease or read index, so they can be stale.
+- **Transactions aim for snapshot isolation, not serializability.** Cleanup of abandoned locks relies on a simple timeout.
+- **Search can return partial results.** A search asks only the first node listed for a remote shard, and skips it without an error
+  if that node cannot be reached.
+- **The simulator is a scaffold.** It builds nodes and steps a clock; it does not yet run a workload or check results.
+- **The WebAssembly client compiles, but cannot reach the server**, which does not speak gRPC-Web.
 
-## ⚠️ Limitations & Future Work
+## Formal models
 
-Strata v0.1.0 is a robust foundation, but has several intentional limitations designed for this release scope:
-1. **No External Consistency:** Strata uses Hybrid Logical Clocks (HLCs), not TrueTime. It guarantees serializability, but not strict external consistency across geographically distant regions without bounding clock skew.
-2. **Simplified GC Worker:** The current garbage collection for stale transaction locks (abandoned by crashed coordinators) is highly simplified. A more robust lease-based expiration mechanism is needed for production.
-3. **Byzantine Faults:** The DST framework currently injects node crashes, packet drops, delays, and partitions (Fail-Stop / Crash-Recovery faults). It does not model exhaustive Byzantine (malicious) faults.
-4. **Range Queries:** Data is entirely Hash Sharded to optimize vector scatter-gather workloads. Standard scalar range queries currently require a full scatter-gather fan-out.
+[`docs/formal/`](docs/formal/) holds TLA+ specifications of Raft, joint consensus and the commit protocol, written alongside
+the code. They describe the design and do not check the Rust. No model-checker output is recorded, and the joint-consensus
+model puts no bound on election terms, so it cannot be explored exhaustively as written.
 
----
+## More
 
-## 📖 Design Decisions
-For a deep dive into the architectural trade-offs (e.g., Vamana vs HNSW, Hash vs Range sharding, Percolator vs Basic 2PC), see **[docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md)**.
+[Architecture](docs/ARCHITECTURE.md) · [Design decisions](docs/DESIGN_DECISIONS.md)
