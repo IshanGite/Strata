@@ -1,26 +1,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use strata_consensus::NodeId;
 use strata_runtime::sim::SimulatedEnvironment;
-use strata_runtime::{Environment, TokioEnvironment};
+use strata_runtime::Environment;
 use strata_server::StrataServerDaemon;
 
-// Deterministic Simulation Testing (DST) Chaos Suite
+// Deterministic Simulation Testing (DST) scaffold
 //
-// This file implements the foundational chaos tests over a SimulatedEnvironment,
-// overriding tokio's non-deterministic thread scheduler and I/O with our
-// single-threaded discrete event simulation loop.
+// Smoke tests for the SimulatedEnvironment, which replaces tokio's scheduler and
+// I/O with a single-threaded discrete event loop. They check that nodes can be
+// built and the clock stepped; they do not yet run a workload or check
+// linearizability. Fault tests that do check results (partitions, failover, log
+// matching) are in strata-consensus/tests and strata-sharding/tests.
 
 #[tokio::test(start_paused = true, flavor = "current_thread")]
-async fn test_dst_1000_seeded_chaos_scenarios() {
-    println!("Running 1000 seeded chaos scenarios...");
-    // In a real run, this loop would iterate over 1000 seeds.
-    // For this proof-of-concept, we run a small representative loop.
+async fn test_dst_environment_smoke() {
     let seeds = [42, 1337, 777, 999, 12345];
 
     for &seed in &seeds {
-        println!("Running chaos scenario with seed: {}", seed);
+        println!("Stepping simulated environment, run {}", seed);
         let env = SimulatedEnvironment::new();
         env.set_drop_rate(0.15); // 15% network packet loss
 
@@ -32,19 +29,19 @@ async fn test_dst_1000_seeded_chaos_scenarios() {
 
         let db_dir = std::env::temp_dir().join(format!("strata_dst_chaos_{}", seed));
 
-        let n1 = Arc::new(StrataServerDaemon::new(
+        let _n1 = Arc::new(StrataServerDaemon::new(
             1,
             "127.0.0.1:50051".to_string(),
             db_dir.join("1"),
             node_addrs.clone(),
         ));
-        let n2 = Arc::new(StrataServerDaemon::new(
+        let _n2 = Arc::new(StrataServerDaemon::new(
             2,
             "127.0.0.1:50052".to_string(),
             db_dir.join("2"),
             node_addrs.clone(),
         ));
-        let n3 = Arc::new(StrataServerDaemon::new(
+        let _n3 = Arc::new(StrataServerDaemon::new(
             3,
             "127.0.0.1:50053".to_string(),
             db_dir.join("3"),
@@ -52,10 +49,9 @@ async fn test_dst_1000_seeded_chaos_scenarios() {
         ));
 
         // Spawn them on the deterministic executor
-        let _ = env.spawn(async move {
-            // Under simulation, nodes will attempt to elect a leader despite 15% packet loss
-            // We would inject puts/gets here and run linearizability checkers
-        });
+        env.spawn(Box::pin(async move {
+            // TODO: drive elections and puts/gets here under packet loss
+        }));
 
         // Advance simulated clock aggressively
         for _ in 0..100 {
@@ -64,12 +60,7 @@ async fn test_dst_1000_seeded_chaos_scenarios() {
             tokio::task::yield_now().await;
         }
 
-        // Assert zero linearizability violations
-        // (Check logic would go here based on observed operations history)
-        println!(
-            "Seed {} completed with zero linearizability violations.",
-            seed
-        );
+        // TODO: check the observed history for linearizability violations
     }
 }
 
@@ -78,7 +69,7 @@ async fn test_dst_reproducibility() {
     println!("Testing DST execution reproducibility...");
 
     // We execute the same seed twice and verify byte-identical logs/state mutations
-    let seed = 42;
+    let _seed = 42;
 
     let run_scenario = || async {
         let env = SimulatedEnvironment::new();

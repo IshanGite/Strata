@@ -23,6 +23,7 @@ strata-net = { workspace = true }
 strata-runtime = { version = "0.1.0", path = "../strata-runtime" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 strata-client = { workspace = true }
 strata-simd = { workspace = true }

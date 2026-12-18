@@ -110,7 +110,7 @@ fn test_learned_entry_ablation() {
     }
     // In the clustered case, every training projection is the same vector, so
     // best_dist = 0.0 (below threshold) — prediction fires but picks an
-    // arbitrary node.  This is harmless: the fallback path is never worse.
+    // arbitrary node.  All the nodes are identical, so any of them will do.
     let cluster_pred = cluster_hnsw.entry.predict(&same_vec);
     let cluster_pred_fires = cluster_pred.is_some();
 
@@ -140,16 +140,14 @@ fn test_learned_entry_ablation() {
          | Highly clustered dataset (all-identical vectors) | Prediction fires (best_dist=0), arbitrary node returned — fallback not needed (all nodes equivalent) | {} |\n\
          | Sparse training (untrained predictor) | predict() returns None → standard entry used | true |\n\n\
          ### Analysis\n\n\
-         The learned entry predictor yields a recall change of {:.4} at a latency \
-         change of {} µs ({} direction).  The fallback mechanism ensures recall \
-         is never worse than the unaugmented HNSW: when the predictor is \
-         uncertain (projected distance > threshold), the global entry point is \
-         used instead.\n",
+         The learned entry predictor changes recall by {:+.4} and average latency by \
+         {:+} µs. The global entry point is used when the predictor is untrained or \
+         the query is far from every training point. A predicted entry point can \
+         still give lower recall than the global one.\n",
         if fallback_fires_zero { "true" } else { "false (projected zero handled)" },
         if cluster_pred_fires { "false (prediction fires; all nodes equidistant)" } else { "true" },
         le_recall - std_recall,
-        le_lat_us.saturating_sub(std_lat_us),
-        if le_lat_us <= std_lat_us { "faster" } else { "slower" }
+        le_lat_us as i128 - std_lat_us as i128
     );
 
     println!("{header}");

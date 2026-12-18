@@ -42,3 +42,7 @@ strata-client = { path = "strata-client" }
 strata-server = { path = "strata-server" }
 strata-bench = { path = "strata-bench" }
 strata-fuzz = { path = "strata-fuzz" }
+
+# The recall tests search tens of thousands of vectors; unoptimised they take many minutes.
+[profile.test]
+opt-level = 2

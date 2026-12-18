@@ -57,8 +57,10 @@ pub struct VamanaGraph {
     pub adj: HashMap<u64, Vec<u64>>,
     /// Full-precision vectors keyed by node ID.
     pub vectors: HashMap<u64, Vec<f32>>,
-    /// Medoid node ID (used as the search starting point).
+    /// Medoid node ID (the first search starting point).
     pub medoid_id: u64,
+    /// Every search starting point, medoid first. Together they reach every node.
+    pub entry_points: Vec<u64>,
     /// Vector dimension.
     pub dim: usize,
 }
@@ -82,6 +84,7 @@ pub fn build_vamana_graph(vectors: &[(u64, Vec<f32>)], config: &VamanaConfig) ->
     let id_to_vec: HashMap<u64, &Vec<f32>> = vectors.iter().map(|(id, v)| (*id, v)).collect();
 
     let medoid_id = find_medoid(vectors);
+    let mut entry_points = spread_entry_points(vectors, medoid_id);
     let all_ids: Vec<u64> = vectors.iter().map(|(id, _)| *id).collect();
 
     // Initialise: give each node r random (distinct) neighbours.
@@ -89,11 +92,13 @@ pub fn build_vamana_graph(vectors: &[(u64, Vec<f32>)], config: &VamanaConfig) ->
     {
         let mut rng = rand::thread_rng();
         for &(id, _) in vectors {
-            let mut pool = all_ids.clone();
-            pool.retain(|&x| x != id);
-            pool.shuffle(&mut rng);
-            pool.truncate(config.r);
-            adj.insert(id, pool);
+            let nbrs: Vec<u64> = rand::seq::index::sample(&mut rng, n, n.min(config.r + 1))
+                .into_iter()
+                .map(|i| all_ids[i])
+                .filter(|&x| x != id)
+                .take(config.r)
+                .collect();
+            adj.insert(id, nbrs);
         }
     }
 
@@ -108,9 +113,9 @@ pub fn build_vamana_graph(vectors: &[(u64, Vec<f32>)], config: &VamanaConfig) ->
         for p_id in order {
             let p_vec = id_to_vec[&p_id];
 
-            // Greedy search from medoid → candidate set.
+            // Greedy search from the entry points → candidate set.
             let candidates =
-                greedy_search_graph(&adj, &id_to_vec, medoid_id, p_vec, config.l_build);
+                greedy_search_graph(&adj, &id_to_vec, &entry_points, p_vec, config.l_build);
 
             // Merge candidates with current neighbours (excluding self).
             let mut v_set: HashSet<u64> = candidates.into_iter().collect();
@@ -141,10 +146,13 @@ pub fn build_vamana_graph(vectors: &[(u64, Vec<f32>)], config: &VamanaConfig) ->
         }
     } // end two-pass loop
 
+    connect_unreachable(&mut adj, &id_to_vec, &all_ids, &mut entry_points, config.r);
+
     VamanaGraph {
         adj,
         vectors: vectors.iter().map(|(id, v)| (*id, v.clone())).collect(),
         medoid_id,
+        entry_points,
         dim,
     }
 }
@@ -188,11 +196,12 @@ pub fn robust_prune(
 
 // ── Greedy search on the current (partial) graph ──────────────────────────────
 
-/// Beam search on the current adjacency graph, returning up to `l` nearest IDs.
+/// Beam search on the current adjacency graph from `starts`, returning up to
+/// `l` nearest IDs.
 pub(crate) fn greedy_search_graph(
     adj: &HashMap<u64, Vec<u64>>,
     id_to_vec: &HashMap<u64, &Vec<f32>>,
-    start: u64,
+    starts: &[u64],
     query: &[f32],
     l: usize,
 ) -> Vec<u64> {
@@ -200,11 +209,17 @@ pub(crate) fn greedy_search_graph(
     let mut candidates: BinaryHeap<Reverse<DistId>> = BinaryHeap::new();
     let mut result: BinaryHeap<DistId> = BinaryHeap::new();
 
-    if let Some(start_vec) = id_to_vec.get(&start) {
-        let d = l2_distance(query, start_vec);
-        candidates.push(Reverse(DistId { dist: d, id: start }));
-        result.push(DistId { dist: d, id: start });
-        visited.insert(start);
+    for &start in starts {
+        if let Some(start_vec) = id_to_vec.get(&start) {
+            if visited.insert(start) {
+                let d = l2_distance(query, start_vec);
+                candidates.push(Reverse(DistId { dist: d, id: start }));
+                result.push(DistId { dist: d, id: start });
+                if result.len() > l {
+                    result.pop();
+                }
+            }
+        }
     }
 
     while let Some(Reverse(c)) = candidates.pop() {
@@ -240,6 +255,119 @@ pub(crate) fn greedy_search_graph(
     }
 
     result.into_iter().map(|d| d.id).collect()
+}
+
+// ── Entry points and reachability ────────────────────────────────────────────
+
+/// Upper bound on the entry points chosen up front (they stay in memory).
+const MAX_SPREAD_ENTRY_POINTS: usize = 256;
+
+/// Pick `sqrt(n)` (at most 256) starting points by farthest-first traversal,
+/// beginning at the medoid.
+///
+/// RobustPrune drops long edges between well-separated clusters, so a search
+/// from the medoid alone never leaves the medoid's own cluster. Farthest-first
+/// traversal lands in each such cluster before it revisits any of them.
+fn spread_entry_points(vectors: &[(u64, Vec<f32>)], medoid_id: u64) -> Vec<u64> {
+    let wanted = (vectors.len() as f64).sqrt().ceil() as usize;
+    let wanted = wanted.clamp(1, MAX_SPREAD_ENTRY_POINTS);
+
+    let mut entry_points = vec![medoid_id];
+    let mut last = vectors
+        .iter()
+        .position(|(id, _)| *id == medoid_id)
+        .expect("medoid comes from the dataset");
+    let mut nearest = vec![f32::MAX; vectors.len()];
+
+    while entry_points.len() < wanted {
+        let mut farthest = (0.0f32, last);
+        for (i, (_, v)) in vectors.iter().enumerate() {
+            nearest[i] = nearest[i].min(l2_distance(v, &vectors[last].1));
+            if nearest[i] > farthest.0 {
+                farthest = (nearest[i], i);
+            }
+        }
+        if farthest.0 == 0.0 {
+            break; // every vector coincides with an entry point already
+        }
+        last = farthest.1;
+        entry_points.push(vectors[last].0);
+    }
+    entry_points
+}
+
+/// Nodes that can be reached by following edges from `starts`.
+fn reachable_from(adj: &HashMap<u64, Vec<u64>>, starts: &[u64]) -> HashSet<u64> {
+    let mut seen: HashSet<u64> = starts.iter().copied().collect();
+    let mut stack = starts.to_vec();
+    while let Some(id) = stack.pop() {
+        for &nb in adj.get(&id).into_iter().flatten() {
+            if seen.insert(nb) {
+                stack.push(nb);
+            }
+        }
+    }
+    seen
+}
+
+/// Make every node reachable from `entry_points` without exceeding degree `r`.
+///
+/// Pruning can remove the last edge that points at a node. Each such node gets
+/// an edge back from one of its own neighbours, taking a free slot or replacing
+/// an edge whose target has other ways in. Whatever is still cut off after a few
+/// rounds becomes an entry point itself.
+fn connect_unreachable(
+    adj: &mut HashMap<u64, Vec<u64>>,
+    id_to_vec: &HashMap<u64, &Vec<f32>>,
+    all_ids: &[u64],
+    entry_points: &mut Vec<u64>,
+    r: usize,
+) {
+    let mut in_degree: HashMap<u64, usize> = HashMap::with_capacity(all_ids.len());
+    for &nb in adj.values().flatten() {
+        *in_degree.entry(nb).or_default() += 1;
+    }
+
+    for _ in 0..4 {
+        let reachable = reachable_from(adj, entry_points);
+        if reachable.len() == all_ids.len() {
+            return;
+        }
+        for &id in all_ids.iter().filter(|id| !reachable.contains(id)) {
+            let hosts: Vec<u64> = adj[&id]
+                .iter()
+                .copied()
+                .filter(|nb| reachable.contains(nb))
+                .collect();
+            for host in hosts {
+                let host_vec = id_to_vec[&host];
+                let nbrs = adj.get_mut(&host).expect("every node has a list");
+                if nbrs.len() < r {
+                    nbrs.push(id);
+                } else {
+                    let spare = (0..nbrs.len())
+                        .filter(|&i| in_degree.get(&nbrs[i]).is_some_and(|&d| d > 1))
+                        .max_by(|&a, &b| {
+                            l2_distance(host_vec, id_to_vec[&nbrs[a]])
+                                .total_cmp(&l2_distance(host_vec, id_to_vec[&nbrs[b]]))
+                        });
+                    let Some(i) = spare else { continue };
+                    *in_degree.get_mut(&nbrs[i]).expect("counted above") -= 1;
+                    nbrs[i] = id;
+                }
+                *in_degree.entry(id).or_default() += 1;
+                break;
+            }
+        }
+    }
+
+    let mut reachable = reachable_from(adj, entry_points);
+    for &id in all_ids {
+        if !reachable.contains(&id) {
+            entry_points.push(id);
+            reachable.extend(reachable_from(adj, &[id]));
+        }
+    }
 }
 
 // ── Medoid ────────────────────────────────────────────────────────────────────

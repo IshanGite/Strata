@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use strata_client::StrataClient;
+use strata_index::AnnIndex;
 use strata_server::StrataServerDaemon;
 use strata_sharding::{RangeRoute, RoutingTable, ShardId};
 use strata_simd::l2_distance;
@@ -464,4 +466,87 @@ async fn test_cross_shard_txn_over_real_network() {
     daemon2.shutdown();
     daemon3.shutdown();
     let _ = tokio::join!(h1, h2, h3);
+}
+
+/// Each node holds a different shard, so the search has to cross the network.
+/// The node that receives a forwarded search must answer from its own shards
+/// only, or the two nodes keep forwarding it to each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_search_knn_across_nodes_holding_different_shards() {
+    let temp_dir = TempDir::new().unwrap();
+    let addrs: Vec<String> = (0..2)
+        .map(|_| format!("127.0.0.1:{}", find_free_port()))
+        .collect();
+    let node_addrs: HashMap<u64, String> = (1..=2u64)
+        .zip(&addrs)
+        .map(|(id, a)| (id, format!("http://{a}")))
+        .collect();
+
+    let mut table = RoutingTable::new();
+    table.routes = vec![
+        RangeRoute {
+            start_key: b"a".to_vec(),
+            end_key: b"m".to_vec(),
+            shard_id: ShardId(1),
+            raft_group: vec![1],
+        },
+        RangeRoute {
+            start_key: b"m".to_vec(),
+            end_key: b"z".to_vec(),
+            shard_id: ShardId(2),
+            raft_group: vec![2],
+        },
+    ];
+
+    let mut daemons = Vec::new();
+    let mut handles = Vec::new();
+    for (id, addr) in (1..=2u64).zip(&addrs) {
+        let daemon = Arc::new(StrataServerDaemon::new(
+            id,
+            addr.clone(),
+            temp_dir.path().join(format!("node_{id}")),
+            node_addrs.clone(),
+        ));
+        *daemon.table.lock() = table.clone();
+        daemon.start_shard(ShardId(id as u32), vec![]);
+        let shard = daemon.indexes.lock()[&ShardId(id as u32)].clone();
+        let mut vector = vec![0.0f32; 128];
+        vector[0] = id as f32;
+        shard.lock().insert(id, &vector).unwrap();
+
+        let running = daemon.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = running.run().await;
+        }));
+        daemons.push(daemon);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+    let client = StrataClient::connect(vec![format!("http://{}", addrs[0])])
+        .await
+        .unwrap();
+    let hits = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.search_knn(vec![0.0f32; 128], 2),
+    )
+    .await
+    .expect("search did not return")
+    .unwrap();
+    let ids: Vec<u64> = hits.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![1, 2], "one hit from each node");
+    for daemon in &daemons {
+        let served = daemon.searches_served.load(Ordering::Relaxed);
+        assert_eq!(
+            served, 1,
+            "node {} was asked {served} times",
+            daemon.node_id
+        );
+    }
+
+    for daemon in &daemons {
+        daemon.shutdown();
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
 }

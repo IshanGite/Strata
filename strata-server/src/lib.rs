@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tonic::transport::Server;
 
@@ -12,7 +13,7 @@ use strata_net::proto::{
     strata_service_server::{StrataService, StrataServiceServer},
     *,
 };
-use strata_net::{GrpcRaftTransport, GrpcStrataClient, StrataNetworkClientTrait};
+use strata_net::{GrpcRaftTransport, GrpcStrataClient, LOCAL_SHARDS_ONLY};
 use strata_planner::{QueryPlanner, VectorQuery};
 use strata_sharding::{MultiRaftNode, RoutingTable, ShardCommand, ShardId, ShardRouter};
 use strata_storage::HlcTimestamp;
@@ -33,6 +34,8 @@ pub struct StrataServerDaemon {
     pub node_servers:
         Arc<parking_lot::Mutex<HashMap<NodeId, Arc<MultiRaftNode<GrpcRaftTransport>>>>>,
     pub shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// k-NN searches this node has answered, forwarded ones included.
+    pub searches_served: AtomicU64,
 }
 
 impl StrataServerDaemon {
@@ -76,6 +79,7 @@ impl StrataServerDaemon {
             node_addrs: Arc::new(Mutex::new(node_addrs)),
             node_servers,
             shutdown_tx: Mutex::new(None),
+            searches_served: AtomicU64::new(0),
         }
     }
 
@@ -226,6 +230,20 @@ impl StrataServerDaemon {
         radius: Option<f32>,
         filter: Option<roaring::RoaringBitmap>,
     ) -> Result<Vec<(u64, f32)>, String> {
+        self.search_shards(vector, k, radius, filter, true).await
+    }
+
+    /// Search the local shards and, if `forward` is set, ask the other nodes
+    /// for the shards this one does not hold.
+    async fn search_shards(
+        &self,
+        vector: Vec<f32>,
+        k: usize,
+        radius: Option<f32>,
+        filter: Option<roaring::RoaringBitmap>,
+        forward: bool,
+    ) -> Result<Vec<(u64, f32)>, String> {
+        self.searches_served.fetch_add(1, Ordering::Relaxed);
         let routes = self.table.lock().routes.clone();
         let query = VectorQuery::new(vector.clone(), k);
         let query = if let Some(r) = radius {
@@ -240,6 +258,7 @@ impl StrataServerDaemon {
         };
 
         let mut all_results: Vec<(u64, f32)> = Vec::new();
+        let mut remote_nodes = BTreeSet::new();
 
         for route in routes {
             let shard_id = route.shard_id;
@@ -263,18 +282,21 @@ impl StrataServerDaemon {
                     }
                     all_results.extend(hits);
                 }
-            } else {
-                // Remote shard scatter via gRPC client
-                let leader_node = route.raft_group.first().copied().unwrap_or(1);
-                let addr_opt = self.node_addrs.lock().get(&leader_node).cloned();
-                if let Some(addr) = addr_opt {
-                    if let Ok(client) = GrpcStrataClient::connect(addr).await {
-                        if let Ok(hits) = client
-                            .search_knn(vector.clone(), k, radius, filter.clone())
-                            .await
-                        {
-                            all_results.extend(hits);
-                        }
+            } else if forward {
+                remote_nodes.insert(route.raft_group.first().copied().unwrap_or(1));
+            }
+        }
+
+        // A node answers for every shard it holds, so ask each one once.
+        for node in remote_nodes {
+            let addr_opt = self.node_addrs.lock().get(&node).cloned();
+            if let Some(addr) = addr_opt {
+                if let Ok(client) = GrpcStrataClient::connect(addr).await {
+                    if let Ok(hits) = client
+                        .search_local_shards(vector.clone(), k, radius, filter.clone())
+                        .await
+                    {
+                        all_results.extend(hits);
                     }
                 }
             }
@@ -590,6 +612,7 @@ impl StrataService for StrataServiceImpl {
         &self,
         request: tonic::Request<SearchKnnRequest>,
     ) -> Result<tonic::Response<SearchKnnResponse>, tonic::Status> {
+        let forward = !request.metadata().contains_key(LOCAL_SHARDS_ONLY);
         let req = request.into_inner();
         let filter = if !req.filter_bitmap.is_empty() {
             roaring::RoaringBitmap::deserialize_from(&req.filter_bitmap[..]).ok()
@@ -599,7 +622,7 @@ impl StrataService for StrataServiceImpl {
 
         match self
             .daemon
-            .handle_search_knn(req.vector, req.k as usize, req.radius, filter)
+            .search_shards(req.vector, req.k as usize, req.radius, filter, forward)
             .await
         {
             Ok(results) => {

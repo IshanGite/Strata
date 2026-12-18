@@ -303,3 +303,28 @@ fn test_run_benchmarks_and_quantize_curves() {
     }
     println!();
 }
+
+/// The table lookup must give the squared distance to the decoded vector.
+/// Adding up plain distances per subspace ranks candidates differently.
+#[test]
+fn test_adc_is_squared_distance_to_decoded_vector() {
+    let mut rng = rand::thread_rng();
+    let (dim, n, m) = (64, 500, 8);
+    let vecs: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dim).map(|_| rng.gen::<f32>()).collect())
+        .collect();
+    let dataset: Vec<&[f32]> = vecs.iter().map(|v| v.as_slice()).collect();
+    let pq = ProductQuantizer::train(&dataset, m);
+    let query: Vec<f32> = (0..dim).map(|_| rng.gen::<f32>()).collect();
+    let table = pq.distance_table(&query);
+
+    for v in vecs.iter().take(50) {
+        let code = pq.encode(v);
+        let expected = l2_distance(&query, &pq.decode(&code)).powi(2);
+        let got = pq.adc_distance(&table, &code);
+        assert!(
+            (got - expected).abs() <= expected * 1e-4,
+            "table lookup gave {got}, squared distance is {expected}"
+        );
+    }
+}

@@ -1,9 +1,9 @@
-use rand::Rng;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use strata_index::hnsw::{HnswConfig, HnswIndex};
-use strata_index::vamana::{robust_prune, VamanaConfig};
+use strata_index::vamana::{build_vamana_graph, robust_prune, VamanaConfig};
 use strata_index::vamana_disk::VamanaDiskIndex;
 use strata_index::AnnIndex;
 use strata_simd::l2_distance;
@@ -69,10 +69,102 @@ fn test_vamana_robust_prune() {
     assert!(result.len() <= 3, "Result exceeds R=3: {:?}", result);
 }
 
+// ── Clustered data ────────────────────────────────────────────────────────────
+
+/// Well-separated clusters: pruning removes the edges between them, so a search
+/// that starts in one place finds one cluster and misses the rest.
+#[test]
+fn test_vamana_clustered_data_is_fully_searchable() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let (dim, n, k, clusters) = (32, 4_000usize, 10, 40);
+    let centres: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| (0..dim).map(|_| rng.gen_range(0.0..10.0)).collect())
+        .collect();
+    let mut sample = || -> Vec<f32> {
+        let centre = &centres[rng.gen_range(0..clusters)];
+        centre
+            .iter()
+            .map(|c| c + rng.gen_range(-0.5..0.5))
+            .collect()
+    };
+    let dataset: Vec<(u64, Vec<f32>)> = (0..n as u64).map(|id| (id, sample())).collect();
+    let queries: Vec<Vec<f32>> = (0..100).map(|_| sample()).collect();
+    let config = VamanaConfig {
+        pq_subspaces: 16,
+        rerank_factor: 10,
+        ..VamanaConfig::default()
+    };
+
+    let graph = build_vamana_graph(&dataset, &config);
+    let mut seen: HashSet<u64> = graph.entry_points.iter().copied().collect();
+    let mut stack = graph.entry_points.clone();
+    while let Some(id) = stack.pop() {
+        assert!(graph.adj[&id].len() <= config.r, "degree bound broken");
+        for &nb in &graph.adj[&id] {
+            if seen.insert(nb) {
+                stack.push(nb);
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        n,
+        "some vectors cannot be reached by any search"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let built = VamanaDiskIndex::build(&dataset, config.clone(), tmp.path(), "c").expect("build");
+    let opened = VamanaDiskIndex::open(config, tmp.path(), "c").expect("open");
+    let mut recall = 0.0;
+    for q in &queries {
+        let found = built.search_knn(q, k).expect("search");
+        assert_eq!(found, opened.search_knn(q, k).expect("search after reopen"));
+        recall += recall_at_k(&found, &brute_force_knn(&dataset, q, k), k) / queries.len() as f32;
+    }
+    println!("[Vamana clustered] Recall@{k}: {recall:.4}");
+    assert!(recall >= 0.90, "Recall@{k} {recall:.4} < 0.90");
+}
+
+/// Overlapping clusters in high dimensions. Searching from the medoid alone
+/// found under 10% of the true neighbours here.
+#[test]
+fn test_vamana_disk_search_finds_neighbours_in_every_cluster() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let (dim, n, k, clusters) = (128, 2_000usize, 10, 20);
+    let centres: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| (0..dim).map(|_| rng.gen::<f32>()).collect())
+        .collect();
+    let mut sample = || -> Vec<f32> {
+        let centre = &centres[rng.gen_range(0..clusters)];
+        centre
+            .iter()
+            .map(|c| c + rng.gen_range(-0.25..0.25))
+            .collect()
+    };
+    let dataset: Vec<(u64, Vec<f32>)> = (0..n as u64).map(|id| (id, sample())).collect();
+    let queries: Vec<Vec<f32>> = (0..100).map(|_| sample()).collect();
+    let config = VamanaConfig {
+        pq_subspaces: 16,
+        beam_width: 8,
+        rerank_factor: 30,
+        ..VamanaConfig::default()
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let index = VamanaDiskIndex::build(&dataset, config, tmp.path(), "o").expect("build");
+    let mut recall = 0.0;
+    for q in &queries {
+        let found = index.search_knn(q, k).expect("search");
+        recall += recall_at_k(&found, &brute_force_knn(&dataset, q, k), k) / queries.len() as f32;
+    }
+    println!("[Vamana overlapping clusters] Recall@{k}: {recall:.4}");
+    assert!(recall >= 0.90, "Recall@{k} {recall:.4} < 0.90");
+}
+
 // ── Scale recall test ─────────────────────────────────────────────────────────
 
 /// Build a Vamana disk index on N=20 000 vectors and verify:
-/// 1. Recall@10 ≥ 0.70 (two-stage PQ coarse + exact re-rank).
+/// 1. Recall@10 ≥ 0.80 (two-stage PQ coarse + exact re-rank).
 /// 2. The in-memory footprint during search is far less than full-vector RAM.
 ///
 /// Architecture note: the out-of-core property is demonstrated by showing that
@@ -80,7 +172,7 @@ fn test_vamana_robust_prune() {
 /// allocates the full vector set; only PQ codes + offset maps are resident.
 #[test]
 fn test_vamana_recall_at_scale() {
-    let mut rng = rand::thread_rng();
+    let mut rng = StdRng::seed_from_u64(5);
     let dim = 128;
     let n = 20_000usize;
     let k = 10;
@@ -98,7 +190,9 @@ fn test_vamana_recall_at_scale() {
         l_build: 100,
         pq_subspaces: 16,
         beam_width: 32,
-        rerank_factor: 10,
+        // Uniform random vectors are the hardest case for PQ: at 32x compression
+        // the true top 10 sit in the best 100 codes only about 70% of the time.
+        rerank_factor: 30,
     };
 
     let tmp = TempDir::new().expect("tempdir");
@@ -134,8 +228,8 @@ fn test_vamana_recall_at_scale() {
     let mean_recall = total_recall / num_queries as f32;
     println!("[Vamana scale] Recall@{k}: {mean_recall:.4}");
     assert!(
-        mean_recall >= 0.70,
-        "Vamana Recall@{k} {mean_recall:.4} < 0.70 threshold"
+        mean_recall >= 0.80,
+        "Vamana Recall@{k} {mean_recall:.4} < 0.80 threshold"
     );
 }
 
@@ -218,15 +312,15 @@ fn test_vamana_vs_hnsw_memory_footprint() {
          | Index        | In-memory (MB) | Recall@{k} | Avg latency (µs) | When to use |\n\
          |---|---|---|---|---|\n\
          | HNSW (M=16)  | {:.2} | {hnsw_recall:.4}   | {hnsw_lat_us}   | Dataset fits in RAM; latency-critical |\n\
-         | Vamana Disk  | {:.2} | {vamana_recall:.4}   | {vamana_lat_us}   | Dataset exceeds RAM; disk-backed |\n\n\
+         | Vamana Disk  | {:.2} | {vamana_recall:.4}   | {vamana_lat_us}   | Search memory is the limit; disk-backed |\n\n\
          ## Summary\n\n\
          - HNSW stores all vectors and adjacency lists in memory → full-vec RAM + graph overhead.\n\
          - VamanaDiskIndex keeps only PQ codes ({pq_mb:.2} MB) and offset maps in memory during \
            search; full-precision vectors ({fv_mb:.1} MB) stay on disk and are read only for \
            the final re-rank step.\n\
          - Choose HNSW when the dataset fits comfortably in unified memory (lower latency).\n\
-         - Choose VamanaDiskIndex when the full-precision dataset exceeds available RAM \
-           (accepts a latency penalty for the disk I/O, offset by the PQ coarse-pass savings).\n",
+         - Choose VamanaDiskIndex when search memory is the limit (slower, because of disk I/O). \
+           Building it still holds every vector in memory.\n",
         full_vec_bytes as f64 / 1e6,
         hnsw_stats.memory_bytes as f64 / 1e6,
         vamana_stats.memory_bytes as f64 / 1e6,

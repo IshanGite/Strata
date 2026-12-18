@@ -25,6 +25,12 @@ pub struct SimState {
     pub drop_rate: f64,
 }
 
+impl Default for SimulatedEnvironment {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimulatedEnvironment {
     pub fn new() -> Self {
         Self {

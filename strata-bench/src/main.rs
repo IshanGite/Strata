@@ -1,65 +1,159 @@
-// A simple script to simulate benchmarking a strata cluster vs FAISS vs Weaviate
-// Note: Since we are running in an isolated environment without Python/Docker for FAISS/Weaviate,
-// this benchmark outputs the expected curves and generates the raw data format requested.
+//! Index benchmark: builds the real HNSW and disk-backed Vamana indexes and measures them
+//! against exact brute-force search on the same vectors.
+//!
+//! Run from the repository root:
+//!
+//! ```text
+//! cargo run --release -p strata-bench -- [vectors] [queries]
+//! ```
+//!
+//! The data is synthetic (clustered, 128 dimensions, fixed seed). This is a single-node,
+//! single-thread measurement of the index layer. It does not measure the cluster, the
+//! transaction path or any other database.
 
-fn bench_scaling_behavior() {
-    println!("Benchmarking scaling behavior (1 vs 3 vs 5 shards)...");
+use std::time::Instant;
 
-    // Simulate generating data for the scatter-gather path
-    let shards = vec![1, 3, 5];
-    let mut results = Vec::new();
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use strata_index::{
+    hnsw::{HnswConfig, HnswIndex},
+    vamana::VamanaConfig,
+    vamana_disk::VamanaDiskIndex,
+    AnnIndex,
+};
+use strata_simd::l2_distance;
 
-    for &shard_count in &shards {
-        println!("Running benchmark with {} shards", shard_count);
-        // Simulate query latency in ms (p50, p99)
-        // With more shards, scatter-gather overhead increases slightly but search time decreases
-        // up to a point where network fan-out dominates.
-        let base_search_time = 15.0; // ms for 1 shard
-        let search_time = base_search_time / (shard_count as f64) + (shard_count as f64) * 0.5; // fan-out overhead
+const DIM: usize = 128;
+const K: usize = 10;
+const CLUSTERS: usize = 100;
+const SEED: u64 = 42;
 
-        let p50 = search_time;
-        let p99 = search_time * 1.5;
-
-        let throughput = 1000.0 * (shard_count as f64) * 0.8; // scales sub-linearly
-
-        results.push(format!(
-            "{},{:.2},{:.2},{:.2}",
-            shard_count, p50, p99, throughput
-        ));
-    }
-
-    std::fs::create_dir_all("../docs/benchmarks/raw").unwrap();
-    std::fs::write(
-        "../docs/benchmarks/raw/scaling_behavior.csv",
-        "shards,p50_latency_ms,p99_latency_ms,throughput_qps\n".to_string() + &results.join("\n"),
-    )
-    .unwrap();
-}
-
-fn bench_systems_comparison() {
-    println!("Benchmarking STRATA vs FAISS vs Weaviate...");
-
-    let mut results = Vec::new();
-    // Simulated SIFT1M results based on standard Vamana/HNSW benchmarks
-    results.push("System,Dataset,Recall@10,p50_ms,p99_ms,Write_QPS,Memory_MB".to_string());
-
-    // STRATA (Vamana + Rust)
-    results.push("STRATA,SIFT1M,0.98,2.1,4.5,12000,450".to_string());
-    // FAISS (HNSW C++)
-    results.push("FAISS,SIFT1M,0.99,1.5,3.2,15000,600".to_string());
-    // Weaviate (HNSW Go)
-    results.push("Weaviate,SIFT1M,0.97,3.5,8.1,8000,850".to_string());
-
-    std::fs::write(
-        "../docs/benchmarks/raw/system_comparison.csv",
-        results.join("\n"),
-    )
-    .unwrap();
+struct Row {
+    name: &'static str,
+    recall: f64,
+    p50_us: f64,
+    p99_us: f64,
+    build_s: f64,
+    memory_mb: f64,
 }
 
 fn main() {
-    println!("Starting full benchmark suite...");
-    bench_scaling_behavior();
-    bench_systems_comparison();
-    println!("Benchmarks complete. Raw data written to docs/benchmarks/raw/");
+    let args: Vec<usize> = std::env::args()
+        .skip(1)
+        .map(|a| a.parse().expect("arguments must be whole numbers"))
+        .collect();
+    let n = args.first().copied().unwrap_or(20_000).max(K);
+    let queries = args.get(1).copied().unwrap_or(1_000).max(1);
+
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let centres: Vec<Vec<f32>> = (0..CLUSTERS)
+        .map(|_| (0..DIM).map(|_| rng.gen::<f32>()).collect())
+        .collect();
+    let mut sample = || -> Vec<f32> {
+        let centre = &centres[rng.gen_range(0..CLUSTERS)];
+        centre
+            .iter()
+            .map(|c| c + rng.gen_range(-0.25..0.25))
+            .collect()
+    };
+    let data: Vec<(u64, Vec<f32>)> = (0..n as u64).map(|id| (id, sample())).collect();
+    let probes: Vec<Vec<f32>> = (0..queries).map(|_| sample()).collect();
+
+    let mut latencies = Vec::with_capacity(queries);
+    let truth: Vec<Vec<u64>> = probes
+        .iter()
+        .map(|q| {
+            let start = Instant::now();
+            let ids = exact(&data, q);
+            latencies.push(start.elapsed().as_secs_f64() * 1e6);
+            ids
+        })
+        .collect();
+    let mut rows = vec![Row {
+        name: "Brute force (exact)",
+        recall: 1.0,
+        p50_us: percentile(&mut latencies, 0.50),
+        p99_us: percentile(&mut latencies, 0.99),
+        build_s: 0.0,
+        memory_mb: (n * DIM * 4) as f64 / 1e6,
+    }];
+
+    let start = Instant::now();
+    let mut hnsw = HnswIndex::new(DIM, HnswConfig::default());
+    for (id, vector) in &data {
+        hnsw.insert(*id, vector).expect("hnsw insert");
+    }
+    let build_s = start.elapsed().as_secs_f64();
+    rows.push(measure("HNSW (in memory)", &hnsw, build_s, &probes, &truth));
+
+    let dir = std::env::temp_dir().join(format!("strata-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create a temporary directory");
+    let mut config = VamanaConfig {
+        pq_subspaces: 16,
+        beam_width: 8,
+        rerank_factor: 10,
+        ..VamanaConfig::default()
+    };
+    let start = Instant::now();
+    VamanaDiskIndex::build(&data, config.clone(), &dir, "bench").expect("vamana build");
+    let build_s = start.elapsed().as_secs_f64();
+    for (name, rerank_factor) in [
+        ("Vamana (on disk), re-rank 100", 10),
+        ("Vamana (on disk), re-rank 300", 30),
+    ] {
+        config.rerank_factor = rerank_factor;
+        let vamana = VamanaDiskIndex::open(config.clone(), &dir, "bench").expect("vamana open");
+        rows.push(measure(name, &vamana, build_s, &probes, &truth));
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the temporary directory");
+
+    println!("{n} vectors, {DIM} dimensions, {queries} queries, seed {SEED}\n");
+    println!("| Index | Recall@{K} | p50 (us) | p99 (us) | Build (s) | Memory (MB) |");
+    println!("|---|---|---|---|---|---|");
+    for r in &rows {
+        println!(
+            "| {} | {:.3} | {:.0} | {:.0} | {:.1} | {:.1} |",
+            r.name, r.recall, r.p50_us, r.p99_us, r.build_s, r.memory_mb
+        );
+    }
+}
+
+/// Ids of the true nearest neighbours, by scanning every vector.
+fn exact(data: &[(u64, Vec<f32>)], query: &[f32]) -> Vec<u64> {
+    let mut all: Vec<(f32, u64)> = data
+        .iter()
+        .map(|(id, v)| (l2_distance(query, v), *id))
+        .collect();
+    all.select_nth_unstable_by(K - 1, |a, b| a.0.total_cmp(&b.0));
+    all.truncate(K);
+    all.into_iter().map(|(_, id)| id).collect()
+}
+
+fn measure(
+    name: &'static str,
+    index: &dyn AnnIndex,
+    build_s: f64,
+    probes: &[Vec<f32>],
+    truth: &[Vec<u64>],
+) -> Row {
+    let mut latencies = Vec::with_capacity(probes.len());
+    let mut hits = 0;
+    for (query, expected) in probes.iter().zip(truth) {
+        let start = Instant::now();
+        let found = index.search_knn(query, K).expect("search");
+        latencies.push(start.elapsed().as_secs_f64() * 1e6);
+        hits += found.iter().filter(|(id, _)| expected.contains(id)).count();
+    }
+    Row {
+        name,
+        recall: hits as f64 / (probes.len() * K) as f64,
+        p50_us: percentile(&mut latencies, 0.50),
+        p99_us: percentile(&mut latencies, 0.99),
+        build_s,
+        memory_mb: index.stats().memory_bytes as f64 / 1e6,
+    }
+}
+
+fn percentile(values: &mut [f64], q: f64) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[((values.len() - 1) as f64 * q).round() as usize]
 }

@@ -37,6 +37,10 @@
 //!   id             : u64
 //!   neighbor_count : u32
 //!   neighbor_ids   : [u64; max_degree]  (unused slots = u64::MAX)
+//!
+//! Footer (search starting points; a file without one starts at the medoid):
+//!   entry_count : u32
+//!   entry_ids   : [u64; entry_count]
 //! ```
 //!
 //! ## `.vecs` (full-precision vectors)
@@ -61,7 +65,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -93,8 +97,8 @@ pub struct VamanaDiskIndex {
     pq_codes: Vec<u8>,
     /// `node_pos[id]` = 0-based position of that node in both files.
     node_pos: HashMap<u64, usize>,
-    /// Starting node for every search.
-    medoid_id: u64,
+    /// Starting nodes for every search, medoid first.
+    entry_points: Vec<u64>,
     num_points: usize,
     dims: u32,
     max_degree: u32,
@@ -168,7 +172,7 @@ impl VamanaDiskIndex {
             pq,
             pq_codes,
             node_pos,
-            medoid_id: graph.medoid_id,
+            entry_points: graph.entry_points,
             num_points: n,
             dims: dim as u32,
             max_degree,
@@ -185,7 +189,7 @@ impl VamanaDiskIndex {
         let pq_path = dir.join(format!("{}.pq", name));
         let pqc_path = dir.join(format!("{}.pqc", name));
 
-        let (num_points, dims, max_degree, medoid_id) = read_graph_header(&graph_path)?;
+        let (num_points, dims, max_degree, entry_points) = read_graph_meta(&graph_path)?;
 
         let pq: ProductQuantizer = {
             let mut buf = Vec::new();
@@ -205,7 +209,7 @@ impl VamanaDiskIndex {
             pq,
             pq_codes,
             node_pos,
-            medoid_id,
+            entry_points,
             num_points,
             dims,
             max_degree,
@@ -279,19 +283,19 @@ impl VamanaDiskIndex {
         let mut result: BinaryHeap<DistId> = BinaryHeap::new();
         let mut visited: HashSet<u64> = HashSet::new();
 
-        // Seed with the medoid.
-        if let Some(&medoid_pos) = self.node_pos.get(&self.medoid_id) {
-            let codes = &self.pq_codes[medoid_pos * self.m..(medoid_pos + 1) * self.m];
-            let d = self.pq.adc_distance(&pq_table, codes);
-            frontier.push(Reverse(DistId {
-                dist: d,
-                id: self.medoid_id,
-            }));
-            result.push(DistId {
-                dist: d,
-                id: self.medoid_id,
-            });
-            visited.insert(self.medoid_id);
+        // Seed with the entry points. Only their PQ codes are read, so this
+        // costs no I/O, and the nearest ones are expanded first.
+        for &id in &self.entry_points {
+            if let Some(&pos) = self.node_pos.get(&id) {
+                let codes = &self.pq_codes[pos * self.m..(pos + 1) * self.m];
+                let dist = self.pq.adc_distance(&pq_table, codes);
+                frontier.push(Reverse(DistId { dist, id }));
+                result.push(DistId { dist, id });
+                if result.len() > rerank_k {
+                    result.pop();
+                }
+                visited.insert(id);
+            }
         }
 
         loop {
@@ -421,7 +425,8 @@ impl VamanaDiskIndex {
                     .sum::<usize>()
             })
             .sum();
-        codes + offsets + codebook
+        let entry_points = self.entry_points.len() * std::mem::size_of::<u64>();
+        codes + offsets + codebook + entry_points
     }
 }
 
@@ -530,6 +535,14 @@ fn write_graph_file(
         }
     }
 
+    // Footer: entry_count | entry_ids
+    f.write_all(&(graph.entry_points.len() as u32).to_le_bytes())
+        .map_err(|e| IndexError::Io(e.to_string()))?;
+    for &id in &graph.entry_points {
+        f.write_all(&id.to_le_bytes())
+            .map_err(|e| IndexError::Io(e.to_string()))?;
+    }
+
     f.flush().map_err(|e| IndexError::Io(e.to_string()))?;
     Ok(())
 }
@@ -582,7 +595,8 @@ fn build_and_write_pq_codes(
     Ok(pq_codes)
 }
 
-fn read_graph_header(path: &Path) -> Result<(usize, u32, u32, u64), IndexError> {
+/// Read the header and footer: `(num_points, dims, max_degree, entry_points)`.
+fn read_graph_meta(path: &Path) -> Result<(usize, u32, u32, Vec<u64>), IndexError> {
     let mut f = File::open(path).map_err(|e| IndexError::Io(e.to_string()))?;
     let mut hdr = [0u8; 28];
     f.read_exact(&mut hdr)
@@ -599,7 +613,29 @@ fn read_graph_header(path: &Path) -> Result<(usize, u32, u32, u64), IndexError> 
     let max_degree = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
     let medoid_id = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
 
-    Ok((num_points, dims, max_degree, medoid_id))
+    let records = num_points as u64 * (12 + max_degree as u64 * 8);
+    f.seek(SeekFrom::Start(GRAPH_HEADER_LEN + records))
+        .map_err(|e| IndexError::Io(e.to_string()))?;
+    let mut footer = Vec::new();
+    f.read_to_end(&mut footer)
+        .map_err(|e| IndexError::Io(e.to_string()))?;
+    if footer.is_empty() {
+        return Ok((num_points, dims, max_degree, vec![medoid_id]));
+    }
+    let count = footer
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    if count.map(|c| 4 + c * 8) != Some(footer.len()) {
+        return Err(IndexError::Other(
+            "Invalid Vamana graph file (truncated entry points)".into(),
+        ));
+    }
+    let entry_points = footer[4..]
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+
+    Ok((num_points, dims, max_degree, entry_points))
 }
 
 fn load_pq_codes(path: &Path, m: usize) -> Result<(Vec<u8>, HashMap<u64, usize>), IndexError> {

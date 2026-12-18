@@ -8,4 +8,5 @@ strata-storage = { workspace = true }
 strata-simd = { workspace = true }
 strata-index = { workspace = true }
 criterion = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }

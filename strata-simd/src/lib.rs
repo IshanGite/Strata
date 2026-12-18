@@ -342,17 +342,22 @@ impl ProductQuantizer {
         decoded
     }
 
+    /// Squared L2 distance from each query sub-vector to each centroid.
+    ///
+    /// Squared distances add up across subspaces; plain L2 distances do not.
     pub fn distance_table(&self, query: &[f32]) -> Vec<f32> {
         let mut table = vec![0.0; self.m * 256];
         for s in 0..self.m {
             let sub = &query[s * self.d_sub..(s + 1) * self.d_sub];
             for k in 0..256 {
-                table[s * 256 + k] = scalar::l2_distance(sub, &self.codebooks[s][k]);
+                let d = scalar::l2_distance(sub, &self.codebooks[s][k]);
+                table[s * 256 + k] = d * d;
             }
         }
         table
     }
 
+    /// Approximate squared L2 distance, summed from a [`Self::distance_table`].
     pub fn adc_distance(&self, lookups: &[f32], encoded: &[u8]) -> f32 {
         #[cfg(target_arch = "aarch64")]
         {

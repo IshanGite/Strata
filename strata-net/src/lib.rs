@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 
 use strata_consensus::{
@@ -231,6 +232,9 @@ pub struct GrpcStrataClient {
     pub client: StrataServiceClient<Channel>,
 }
 
+/// Request metadata that stops a forwarded k-NN search from being forwarded again.
+pub const LOCAL_SHARDS_ONLY: &str = "strata-local-shards-only";
+
 impl GrpcStrataClient {
     pub async fn connect(addr: String) -> Result<Self, String> {
         let channel = Channel::from_shared(addr)
@@ -242,6 +246,63 @@ impl GrpcStrataClient {
             client: StrataServiceClient::new(channel),
         })
     }
+
+    /// Search only the shards the receiving node holds. Used between servers.
+    pub async fn search_local_shards(
+        &self,
+        vector: Vec<f32>,
+        k: usize,
+        radius: Option<f32>,
+        filter: Option<roaring::RoaringBitmap>,
+    ) -> Result<Vec<(u64, f32)>, String> {
+        let mut req = search_request(vector, k, radius, filter)?;
+        req.metadata_mut()
+            .insert(LOCAL_SHARDS_ONLY, MetadataValue::from_static("1"));
+        self.send_search(req).await
+    }
+
+    async fn send_search(
+        &self,
+        req: tonic::Request<proto::SearchKnnRequest>,
+    ) -> Result<Vec<(u64, f32)>, String> {
+        let mut client = self.client.clone();
+        let resp = client
+            .search_knn(req)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_inner();
+
+        if !resp.error.is_empty() {
+            return Err(resp.error);
+        }
+
+        Ok(resp
+            .results
+            .into_iter()
+            .map(|r| (r.id, r.distance))
+            .collect())
+    }
+}
+
+fn search_request(
+    vector: Vec<f32>,
+    k: usize,
+    radius: Option<f32>,
+    filter: Option<roaring::RoaringBitmap>,
+) -> Result<tonic::Request<proto::SearchKnnRequest>, String> {
+    let filter_bitmap = if let Some(f) = filter {
+        let mut buf = Vec::new();
+        f.serialize_into(&mut buf).map_err(|e| e.to_string())?;
+        buf
+    } else {
+        Vec::new()
+    };
+    Ok(tonic::Request::new(proto::SearchKnnRequest {
+        vector,
+        k: k as u64,
+        radius,
+        filter_bitmap,
+    }))
 }
 
 #[async_trait]
@@ -391,36 +452,8 @@ impl StrataNetworkClientTrait for GrpcStrataClient {
         radius: Option<f32>,
         filter: Option<roaring::RoaringBitmap>,
     ) -> Result<Vec<(u64, f32)>, String> {
-        let mut client = self.client.clone();
-        let filter_bitmap = if let Some(f) = filter {
-            let mut buf = Vec::new();
-            f.serialize_into(&mut buf).map_err(|e| e.to_string())?;
-            buf
-        } else {
-            Vec::new()
-        };
-
-        let req = proto::SearchKnnRequest {
-            vector,
-            k: k as u64,
-            radius,
-            filter_bitmap,
-        };
-        let resp = client
-            .search_knn(tonic::Request::new(req))
+        self.send_search(search_request(vector, k, radius, filter)?)
             .await
-            .map_err(|e| e.to_string())?
-            .into_inner();
-
-        if !resp.error.is_empty() {
-            return Err(resp.error);
-        }
-
-        Ok(resp
-            .results
-            .into_iter()
-            .map(|r| (r.id, r.distance))
-            .collect())
     }
 
     async fn search_range(
